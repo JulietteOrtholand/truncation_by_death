@@ -1,0 +1,26 @@
+# Contains private data
+_data/*
+*.csv
+*.xlsx
+*/legacy/*
+legacy/*
+*/results/*
+*/fits/*
+*/predictions/*
+*/reconstructions/*
+*/_outputs/*
+*/post_processing/*
+*.pdf
+*.json
+*.p
+*.png
+*.sha256
+*.pkl.gz
+
+
+#
+.DS_Store
+.ipynb_checkpoints
+__pycache__
+._*
+*.ipynb
