@@ -1,0 +1,480 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import pymc as pm
+import os
+import arviz as az
+from pytensor import tensor as Tensor
+
+
+
+class EstimandTruncatedByDeath(object):
+
+    def __init__(self, 
+                col_long_outcome,
+                col_event_time,
+                col_event_bool,
+                columns_for_pred,
+                visits,
+                col_long_outcome_treated,
+                col_long_outcome_placebo,
+                col_event_time_treated = None, 
+                col_event_bool_treated =  None, 
+                col_event_time_placebo =  None, 
+                col_event_bool_placebo =  None
+                ):
+        
+        self.col_long_outcome = col_long_outcome
+        self.col_event_time = col_event_time
+        self.col_event_bool = col_event_bool
+        self.col_long_outcome_treated = col_long_outcome_treated
+        self.col_long_outcome_placebo = col_long_outcome_placebo
+        self.columns_for_pred = columns_for_pred
+        self.visits = visits
+        # If simulation
+        self.col_event_time_treated = col_event_time_treated
+        self.col_event_bool_treated = col_event_bool_treated
+        self.col_event_time_placebo = col_event_time_placebo
+        self.col_event_bool_placebo = col_event_bool_placebo
+
+    ##########################################################################################################################################################
+    #                                                               DATA METHODS
+    ##########################################################################################################################################################
+
+
+    def check_data(self, df):
+
+        # Assert no loss of follow-up
+        max_visit = df.index.get_level_values('TIME').max()
+        assert len(df[(df[self.col_event_bool]==0)& (df[self.col_event_time]<max_visit)]) == 0
+
+        # Assert no missing data
+        for t_sel in self.visits: 
+            index_alive_t_sel = df[df[self.col_event_time]>t_sel].groupby('ID').first().index
+            index_visit_t_sel = df[(df[self.col_event_time]>t_sel)&(df.index.get_level_values('TIME') == t_sel)].index.get_level_values('ID')
+            assert len(index_alive_t_sel.difference(index_visit_t_sel)) == 0
+    
+    ##########################################################################################################################################################
+    #                                                               SURVIVAL
+    ##########################################################################################################################################################
+
+    
+    @staticmethod
+    def get_survival(hazard, interval_length):
+        return np.exp(-((hazard*interval_length).cumsum(axis = -1)))
+    
+    @staticmethod
+    def get_rmst(hazard, interval_length):
+        survival_data = EstimandTruncatedByDeath.get_survival(hazard, interval_length)
+        return (interval_length * survival_data).cumsum(axis=-1)
+
+    @staticmethod
+    def get_survival_trace(event_time, event_bool, covariates, arm, seed, show):
+        # Model parameters
+        interval_length = 0.5
+        small_delta = 0.001
+
+        # Sampling parameters
+        n_samples = 1000
+        n_tune = 1000
+        n_cores = 4
+
+        # Define intervals so that lambda0 is time varying
+        interval_bounds = np.arange(0, event_time.max() + interval_length + 1, interval_length)
+        n_intervals = interval_bounds.size - 1
+        intervals = np.arange(n_intervals)
+        coords_surv = {"intervals": intervals, "nb_cov": covariates[0]}
+
+        last_period = np.floor((event_time - small_delta) / interval_length).astype(int)
+
+        # Format death event
+        death = np.zeros((len(event_time), n_intervals))
+        death[np.arange(len(event_bool)), last_period] = event_bool
+
+        exposure = np.greater_equal.outer(event_time.to_numpy(), interval_bounds[:-1]) * interval_length
+        exposure[np.arange(len(event_bool)), last_period] = event_time - interval_bounds[last_period]
+
+
+        with pm.Model(coords=coords_surv) as model:
+            mean_gamma_prior = 0.035
+            std_gamma_prior = 0.1
+            lambda_0_j = pm.Gamma("lambda_0_j", 
+                                mean_gamma_prior**2/std_gamma_prior**2, 
+                                mean_gamma_prior/std_gamma_prior**2, 
+                                dims="intervals")
+            alpha_0 = pm.Normal("alpha_0", 0.01, sigma=3, dims = "nb_cov")
+            lambda_0 = pm.Deterministic("lambda_0", Tensor.outer(Tensor.exp(covariates * alpha_0).sum(axis = 1, keepdims = True), lambda_0_j))
+
+            lambda_1_j = pm.Gamma("lambda_1_j", 
+                                mean_gamma_prior**2/std_gamma_prior**2, 
+                                mean_gamma_prior/std_gamma_prior**2, 
+                                dims="intervals")
+            alpha_1 = pm.Normal("alpha_1", 0.01, sigma=3, dims = "nb_cov")
+            lambda_1 = pm.Deterministic("lambda_1", Tensor.outer(Tensor.exp(covariates * alpha_1).sum(axis = 1, keepdims = True), lambda_1_j))
+
+            mu = pm.Deterministic("mu", exposure * (arm* lambda_1 + (1-arm)* lambda_0)) #exposure * (arm* lambda_1 + (1-arm)* lambda_0)
+
+            obs = pm.Poisson("obs", mu, observed=death)
+
+            trace_survival = pm.sample(
+                n_samples,
+                tune=n_tune,
+                target_accept=0.99,
+                cores = n_cores,
+                random_seed=seed,
+            )
+        if show:
+            az.plot_trace(trace_survival, var_names=["alpha_0", "alpha_1"])
+            plt.show()
+
+            for function, function_name in [(EstimandTruncatedByDeath.get_survival, "Survival"), (EstimandTruncatedByDeath.get_rmst, "RMST")]:
+                fig, ax = plt.subplots(ncols=2, sharex=True, sharey=True, figsize=(6, 4))
+                for arm_flag in [0,1]:
+                    base_hazard = trace_survival.posterior[f"lambda_{arm_flag}_j"]
+                    cov_hazard = trace_survival.posterior[f"lambda_{arm_flag}_j"]* np.exp(trace_survival.posterior[f"alpha_{arm_flag}"]).sum(axis = 2)
+
+                    for hazard_type_name, hazard, color in zip(["base", "cov"], [base_hazard, cov_hazard], ["C0", "C1"]):
+
+                        # Compute survival
+                        data_to_plot = function(hazard, interval_length)
+
+                        # Plot survival
+                        az.plot_hdi(interval_bounds[1:], data_to_plot, ax=ax[arm_flag], smooth=False, color=color)
+                        ax[arm_flag].plot(interval_bounds[1:], data_to_plot.mean(("chain", "draw")), color=color, label = hazard_type_name)
+                        ax[arm_flag].set_xlim(0, max(event_time))
+                        ax[arm_flag].set_xlabel("Months since death")
+                        ax[arm_flag].set_ylabel(function_name)
+                        ax[arm_flag].set_title(f"Arm {arm_flag}")
+
+                        ax[arm_flag].legend()
+                    fig.suptitle(function_name)
+        
+        return trace_survival, interval_bounds, interval_length
+    
+
+    ##########################################################################################################################################################
+    #                                                               LONGITUDINAL
+    ##########################################################################################################################################################
+
+    @staticmethod
+    def get_order(X_compo, X_pred, arm_compo):
+        positive_order = arm_compo*(X_compo>X_pred) + (1-arm_compo)*(X_pred>X_compo)
+        #negative_order = arm_compo*(X_compo<X_pred) + (1-arm_compo)*(X_pred<X_compo)
+        equal_order = arm_compo*(X_compo==X_pred) + (1-arm_compo)*(X_pred==X_compo)
+        return positive_order + 0.5*equal_order
+
+    @staticmethod
+    def get_schrodinger_order(t_obs, t_sel, s_miss, s_miss_obs, y_obs, y_miss, w):
+        
+        # if T_obs > t
+        # t_miss < t
+        t_miss_inf_t = -(2*w-1)>0
+        p_t_miss_inf_t = 1 - s_miss
+
+        # t_miss > t
+        diff_long = (y_obs - y_miss)
+        t_miss_sup_t = (2*w-1)*diff_long>0
+        t_miss_equal = (2*w-1)*diff_long==0
+        p_t_miss_sup_t = s_miss
+
+        results = np.where(t_obs > t_sel, (t_miss_inf_t*p_t_miss_inf_t + p_t_miss_sup_t*(t_miss_sup_t+0.5*t_miss_equal)),np.nan)
+        
+        print((t_miss_inf_t*p_t_miss_inf_t).shape)
+        # If T_obs < t
+        # t_miss <= t_obs
+        t_miss_inf_t_obs = -(2*w-1)>0  
+        p_t_miss_inf_t_obs = 1 - s_miss_obs
+
+        # t_miss > t_obs
+        t_miss_sup_t_obs = (2*w-1)>0  
+        p_t_miss_sup_t_obs = s_miss_obs
+
+        results = np.where(t_obs<t_sel, t_miss_inf_t_obs * p_t_miss_inf_t_obs + t_miss_sup_t_obs * p_t_miss_sup_t_obs, results)  
+
+        return results  
+        
+    @staticmethod
+    def get_distance(X_compo,X_pred, arm_compo):
+        positive_order = arm_compo*(X_compo>X_pred) + (1-arm_compo)*(X_pred>X_compo)
+        negative_order = arm_compo*(X_compo<X_pred) + (1-arm_compo)*(X_pred<X_compo)
+        result = np.where(positive_order, np.inf, 0)
+        result = np.where(negative_order, -np.inf, result)
+        return result
+    
+    @staticmethod
+    def get_schrodinger_order_from_distance(d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial):
+        result_diff = (d_miss_harmed>0)*w_miss_harmed + (d_miss_beneficial>0)*w_miss_beneficial
+        result_equal = (d_miss_beneficial==0)*w_miss_beneficial
+        return result_diff + 0.5*result_equal
+
+    @staticmethod
+    def get_schrodinger_distance(t_obs, t_sel, s_miss, s_miss_obs, y_obs, y_miss, w):
+        
+        # HARMING MISSING
+        # (if T_obs > t) & (t_miss < t)
+        d_t_miss_inf_t = -(2*w-1)*np.inf
+        p_t_miss_inf_t = 1 - s_miss
+    
+        # (If T_obs < t) & (t_miss <= t_obs)
+        d_t_miss_inf_t_obs = -(2*w-1)*np.inf
+        p_t_miss_inf_t_obs = 1 - s_miss_obs
+
+        # Store
+        w_miss_harmed = np.where(t_obs > t_sel, p_t_miss_inf_t,p_t_miss_inf_t_obs)
+        d_miss_harmed = np.where(t_obs > t_sel, d_t_miss_inf_t,d_t_miss_inf_t_obs)
+        d_miss_harmed = np.broadcast_to(d_miss_harmed, w_miss_harmed.shape)
+
+        # BENEFICIAL MISSING
+        # (if T_obs > t) & (t_miss > t)
+        diff_long = (y_obs - y_miss)
+        d_t_miss_sup_t = (2*w-1)*diff_long
+        p_t_miss_sup_t = s_miss
+
+        # (If T_obs < t) & (t_miss > t_obs)
+        d_t_miss_sup_t_obs = (2*w-1)*np.inf  
+        p_t_miss_sup_t_obs = s_miss_obs
+        
+        # Store
+        w_miss_beneficial = np.where(t_obs > t_sel, p_t_miss_sup_t,p_t_miss_sup_t_obs)
+        d_miss_beneficial = np.where(t_obs > t_sel, d_t_miss_sup_t,d_t_miss_sup_t_obs)
+
+        return d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial
+        
+    
+##########################################################################################################################################################
+#                                                               ESTIMAND
+##########################################################################################################################################################
+
+
+    def estimate_estimands(self, df, trace_survival, interval_bounds, interval_length, k_draws, seed, shaw):
+
+        df_results = pd.DataFrame(np.nan, 
+                            index = ["PS parameters", "PS imputation", "Pairwise", "SIM"],
+                            columns = self.visits)
+
+        non_informative_std = 100
+        # Sampling parameters
+        n_samples = 1000
+        n_tune = 1000
+        n_cores = 4
+
+        # Baseline input data
+        df_baseline = df.groupby('ID').first()[['ARM', self.col_event_time] + self.columns_for_pred]
+        x_obs = df_baseline[self.columns_for_pred].values
+        arm_obs = df_baseline[["ARM"]].values
+        arm_obs_e = np.expand_dims(arm_obs,1)
+        T_obs = np.expand_dims(np.expand_dims(np.expand_dims(df_baseline.groupby('ID').first()[self.col_event_time].values,0),0),3)
+
+        # Get predicted hazard
+        cov_effect_0 = np.expand_dims(np.exp(np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_survival.posterior[f"alpha_0"].values, (-1,0,1)), 0)).sum(axis = 1),3)
+        hazard_0 = cov_effect_0 * trace_survival.posterior[f"lambda_0_j"].values
+        cov_effect_1 = np.expand_dims(np.exp(np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_survival.posterior[f"alpha_1"].values, (-1,0,1)), 0)).sum(axis = 1),3)
+        hazard_1 = cov_effect_1 * trace_survival.posterior[f"lambda_1_j"].values
+
+        hazard_pred = np.expand_dims((1-arm_obs_e),1)*hazard_1 + np.expand_dims(arm_obs_e,1) * hazard_0
+
+        # Extract counterfactual time of death
+        survival_pred = EstimandTruncatedByDeath.get_survival(hazard_pred, interval_length)
+        T_pred = np.argmin(abs(0.5 - survival_pred), axis = 3)*interval_length # TODO SMARTTER WAY ?
+        T_pred = np.expand_dims(np.transpose(T_pred, (-2,-1,0)),3)
+
+        # Get RMST
+        rmst_data_pred = EstimandTruncatedByDeath.get_rmst(hazard_pred, interval_length)
+        rmst_data_pred = np.transpose(rmst_data_pred, (-3,-2,0, -1))
+
+        for t_sel in self.visits:
+
+            # Join if observed longitudinal values
+            df_t = df_baseline.join(df[df.index.get_level_values('TIME')==t_sel][[self.col_long_outcome]].reset_index("TIME"))
+            df_t[self.col_long_outcome] = df_t[self.col_long_outcome].fillna(-120000000000)
+
+            # Potential outcome
+            y_obs = df_t[[self.col_long_outcome]].values
+            T_obs_t_sel = np.clip(T_obs, a_max = t_sel, a_min = None)
+            T_pred_t_sel = np.clip(T_pred, a_max = t_sel, a_min = None)
+            surv_pred_t_sel = survival_pred[:,:,:,np.argmin((interval_bounds-t_sel)**2)]
+            surv_pred_t_sel = np.expand_dims(np.transpose(surv_pred_t_sel, (-2,-1,0)),3)
+            index_to_keep = np.argmin((interval_bounds-T_obs_t_sel[0,0,:,:])**2, axis =1)
+            surv_pred_t_obs = np.stack([survival_pred[i, :,:, id_] for i, id_ in enumerate(index_to_keep)], axis = 0)
+            surv_pred_t_obs = np.expand_dims(np.transpose(surv_pred_t_obs, (-2,-1,0)),3)
+            
+            # Get always survivors
+            always_survivor = (surv_pred_t_sel*(T_obs>t_sel))[:,:,:,0]
+            always_survivor_e = np.expand_dims(always_survivor,3)
+
+
+            # RMST
+            rmst_t_sel = rmst_data_pred[:,:,:,np.argmin((interval_bounds-t_sel)**2)]
+            rmst_effect = (2*arm_obs_e.T - 1)*(T_obs_t_sel[:,:,:,0] - rmst_t_sel)
+            
+            # Survival linked results storage
+            df_results.loc["Always survivors",t_sel] = EstimandTruncatedByDeath.to_string(always_survivor.sum(axis = 2))
+            df_results.loc["RMST",t_sel] = EstimandTruncatedByDeath.to_string(rmst_effect.mean(axis = 2))
+            
+            list_ps_parameters = []
+            list_ps_imputation = []
+            list_pairwise = []
+            list_sim = []
+
+            for k in range(k_draws):
+
+                # Plot the first iteration
+                if (k == 0) and shaw:
+                    show_graph = True
+                else:
+                    show_graph = False                                                                          
+
+                # Draw from survival posterior chains
+                chain_nb = np.random.random_integers(0,3)
+                draw_nb = np.random.random_integers(0,99)
+
+                # Compute mask
+                mask_data = np.array([always_survivor[int(chain_nb), int(draw_nb)]]).T
+
+                coords_long = {"nb_cov": np.array(self.columns_for_pred)}
+                # Estimation of parameters
+                with pm.Model(coords=coords_long) as model_ps:
+                    
+                    # Input data
+                    x = pm.Data("x", x_obs)
+                    y = pm.Data("y", y_obs)
+                    arm = pm.Data("arm", arm_obs)
+                    mask = pm.Data("mask", mask_data)
+                    t_selected = pm.Data("t_selected", t_sel)
+
+                    # Priors
+                    beta_0_0 = pm.Normal("beta_0_0", mu=-2, tau=3)
+                    beta_1_0 = pm.Normal("beta_1_0", mu=-2, tau=3) 
+                    beta_0_x = pm.Normal("beta_0_x", mu=0, tau=non_informative_std, dims = "nb_cov")
+                    beta_1_x = pm.Normal("beta_1_x", mu=0, tau=non_informative_std, dims = "nb_cov")
+                    sigma = pm.HalfNormal("sigma", non_informative_std)
+                    mu = pm.Deterministic("mu", (beta_0_0 + (x*beta_0_x).sum(axis = 1, keepdims = True) \
+                                                + arm*((beta_1_0 - beta_0_0) + (x*(beta_1_x - beta_0_x)).sum(axis = 1, keepdims = True)))*t_selected)
+
+                    # Likelihood
+                    #obs = pm.Normal("obs", mu*mask, sigma, observed=y*mask)
+                    obs = pm.Potential("obs", mask * pm.logp(pm.Normal.dist(mu=mu, sigma=sigma), y))
+                    
+                    # Sample
+                    trace_ps = pm.sample(n_samples,
+                                        tune=n_tune,
+                                        target_accept=0.99,
+                                        cores = n_cores,
+                                        random_seed=seed,
+                                        )
+                    # Plot
+                    if show_graph:
+                        az.plot_trace(trace_ps, var_names=["beta_0_0", "beta_1_0","beta_0_x", "beta_1_x", "sigma"])
+                        plt.show()
+                    
+
+                # Make predictions  
+                long_cov_effect_0 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_0_x"].values, (-1,0,1)), 0)).sum(axis = 1)
+                long_cov_effect_1 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_1_x"].values, (-1,0,1)), 0)).sum(axis = 1)
+                # Prediction
+                y_pred = (trace_ps.posterior['beta_0_0'].values + long_cov_effect_0 \
+                + (1- arm_obs_e)*((trace_ps.posterior['beta_1_0'].values - trace_ps.posterior['beta_0_0'].values) \
+                                    + (long_cov_effect_1 - long_cov_effect_0)))*t_sel
+                y_pred = np.expand_dims(np.transpose(y_pred, (-2,-1,0)), 3)
+                # Check
+                #y_rec = (trace_ps.posterior['beta_0_0'].values + long_cov_effect_0 \
+                #+ (arm_obs_e)*((trace_ps.posterior['beta_1_0'].values - trace_ps.posterior['beta_0_0'].values) \
+                #                    + (long_cov_effect_1 - long_cov_effect_0)))*t_sel
+                #y_rec = np.expand_dims(np.transpose(y_rec, (-2,-1,0)), 3)
+
+                # Principal stratification effect with parameters
+                ps_effect_parameters = (trace_ps.posterior['beta_1_0'] - trace_ps.posterior['beta_0_0'])*t_sel
+                list_ps_parameters.append(ps_effect_parameters)
+
+                # Principal stratification with imputations
+                ps_effect_imputation = np.average((2 *arm_obs - 1) * (y_obs - y_pred), 
+                                                                axis = 2, 
+                                                                weights = mask_data[:,0])
+                list_ps_imputation.append(ps_effect_imputation)
+
+                # Get Survival Incorporate Median treatment effect
+                d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial = EstimandTruncatedByDeath.get_schrodinger_distance(T_obs, t_sel, surv_pred_t_sel, surv_pred_t_obs, y_obs, y_pred, arm_obs)
+                distances = np.concat([d_miss_harmed, d_miss_beneficial], axis = 2)
+                weights = np.concat([w_miss_harmed, w_miss_beneficial], axis = 2)
+                sim_effect = np.quantile(distances, 0.5, weights = weights, method= 'inverted_cdf', axis = 2)
+                list_sim.append(sim_effect)
+                
+                # Get pairwise comparison treatment effect
+                compare_bool = EstimandTruncatedByDeath.get_schrodinger_order_from_distance(d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial)
+                #get_schrodinger_order(T_obs, t_sel, surv_pred_t_sel, surv_pred_t_obs, y_obs, y_pred, arm_obs)
+                pairwise_effect = np.average(compare_bool,axis=2)
+                list_pairwise.append(pairwise_effect)
+
+            # Treatment effect parameters
+            df_results.loc["PS parameters", t_sel] = EstimandTruncatedByDeath.to_string(list_ps_parameters)
+            df_results.loc["PS imputation",t_sel] = EstimandTruncatedByDeath.to_string(list_ps_imputation) 
+            df_results.loc["Pairwise",t_sel] = EstimandTruncatedByDeath.to_string(list_pairwise) 
+            df_results.loc["SIM",t_sel] = EstimandTruncatedByDeath.to_string(list_sim)
+        
+        return df_results
+
+
+    ##########################################################################################################################################################
+    #                                                               OTHER
+    ##########################################################################################################################################################
+
+
+
+    def add_simulated_estimands(self, df, df_results_in):
+        # Update results format
+        df_results = df_results_in.copy()
+
+        for t_sel in self.visits:
+
+            # Select patients
+            df_t = df.groupby('ID').first()[['ARM', self.col_event_time, self.col_event_time_treated, self.col_event_time_placebo] + self.columns_for_pred]
+            df_t = df_t.join(df[df.index.get_level_values('TIME')==t_sel][['ALSFRS_R_TOTAL', 
+                                                                        self.col_long_outcome_treated, 
+                                                                        self.col_long_outcome_placebo]].reset_index("TIME"))
+            df_t.loc[:, "always_survivors"] = ((df_t[self.col_event_time_treated]>=t_sel).astype(int))*((df_t[self.col_event_time_placebo]>=t_sel).astype(int))
+            df_t['ALSFRS_R_TOTAL'] = df_t['ALSFRS_R_TOTAL'].fillna(-120000000000)
+
+            fake_always_placebo_arm = np.array([0]*len(df_t))
+
+            # RMST
+            real_rmst = (df_t["EVENT_TIME_SIM_TREATED"].clip(upper = t_sel) - df_t["EVENT_TIME_SIM_PLACEBO"].clip(upper = t_sel)).mean()
+            df_results.loc["RMST",(t_sel,"s")] = str(round(real_rmst, 2))
+
+            # Always survivors
+            real_always_survivor = (df_t["EVENT_TIME_SIM_PLACEBO"]>t_sel)&(df_t["EVENT_TIME_SIM_TREATED"]>t_sel)
+            df_results.loc["Always survivors",(t_sel,"s")] = str(real_always_survivor.sum())
+
+            # Real principal stratification effect
+            real_ps_effect = (df_t[real_always_survivor]['ALSFRS_R_TOTAL_SIM_TREATED'] - df_t[real_always_survivor]['ALSFRS_R_TOTAL_SIM_PLACEBO']).mean()
+            df_results.loc["PS parameters",(t_sel,"s")] = str(round(real_ps_effect, 2))
+            df_results.loc["PS imputation",(t_sel,"s")] = str(round(real_ps_effect, 2))
+
+            # Get pairwise comparison treatment effect
+            real_compare_bool = (1-real_always_survivor)*EstimandTruncatedByDeath.get_order(np.clip(df_t["EVENT_TIME_SIM_PLACEBO"], a_min=t_sel, a_max=None),
+                                                        np.clip(df_t["EVENT_TIME_SIM_TREATED"], a_min=t_sel, a_max=None), 
+                                                        fake_always_placebo_arm) \
+                        + real_always_survivor*EstimandTruncatedByDeath.get_order(df_t["ALSFRS_R_TOTAL_SIM_PLACEBO"], 
+                                                        df_t["ALSFRS_R_TOTAL_SIM_TREATED"], 
+                                                        fake_always_placebo_arm)
+            real_pairwise_effect = np.average(real_compare_bool)
+            df_results.loc["Pairwise",(t_sel,"s")] = str(round(real_pairwise_effect, 2))
+
+
+            # Get Survival Incorporate Median treatment effect
+            real_compare_distance = np.where(real_always_survivor,
+                                        (df_t["ALSFRS_R_TOTAL_SIM_TREATED"] - df_t["ALSFRS_R_TOTAL_SIM_PLACEBO"]),
+                                        EstimandTruncatedByDeath.get_distance(np.clip(df_t["EVENT_TIME_SIM_PLACEBO"], a_min=t_sel, a_max=None),
+                                                    np.clip(df_t["EVENT_TIME_SIM_TREATED"], a_min=t_sel, a_max=None), 
+                                                    fake_always_placebo_arm))
+            real_sim_effect = np.median(real_compare_distance)
+            df_results.loc["SIM",(t_sel,"s")] = str(round(real_sim_effect, 2))
+
+        return df_results
+
+
+    @staticmethod
+    def to_string(input):
+        return "[" + ", ".join(str(x) for x in np.quantile(input, [0.025, 0.975]).round(2).astype(str)) + "]"
+
+
+
