@@ -71,7 +71,7 @@ class EstimandTruncatedByDeath(object):
     @staticmethod
     def get_survival_trace(event_time, event_bool, covariates, arm, seed, show):
         # Model parameters
-        interval_length = 0.5
+        interval_length = 0.5 # TODO: Make sure that all visit times are factors of interval_length 
         small_delta = 0.001
 
         # Sampling parameters
@@ -167,17 +167,19 @@ class EstimandTruncatedByDeath(object):
         
         # HARMING MISSING
         # (if T_obs > t) & (t_miss <= t)
-        d_t_miss_inf_t = -(2*w-1)*np.inf
+        d_t_miss_inf_t = (2*w-1)*np.inf
         p_t_miss_inf_t = (1 - s_miss)
     
         # (If T_obs <= t) & (t_miss < t_obs) # Probability of dying at the same time is 0
-        d_t_miss_inf_t_obs = -(2*w-1)*np.inf
+        d_t_miss_inf_t_obs = (2*w-1)*np.inf
         p_t_miss_inf_t_obs = (1 - s_miss_obs)
 
         # Store
         w_miss_harmed = np.where(t_obs > t_sel, p_t_miss_inf_t,p_t_miss_inf_t_obs)
         d_miss_harmed = np.where(t_obs > t_sel, d_t_miss_inf_t,d_t_miss_inf_t_obs)
-        d_miss_harmed = np.broadcast_to(d_miss_harmed, w_miss_harmed.shape)
+
+        w_miss_harmed = np.broadcast_to(w_miss_harmed, y_miss.shape)
+        d_miss_harmed = np.broadcast_to(d_miss_harmed, y_miss.shape)
 
         # BENEFICIAL MISSING
         # (if T_obs > t) & (t_miss > t)
@@ -186,12 +188,14 @@ class EstimandTruncatedByDeath(object):
         p_t_miss_sup_t = s_miss
 
         # (If T_obs <= t) & (t_miss > t_obs)
-        d_t_miss_sup_t_obs = (2*w-1)*np.inf  
+        d_t_miss_sup_t_obs = -(2*w-1)*np.inf  
         p_t_miss_sup_t_obs = s_miss_obs
         
         # Store
         w_miss_beneficial = np.where(t_obs > t_sel, p_t_miss_sup_t,p_t_miss_sup_t_obs)
         d_miss_beneficial = np.where(t_obs > t_sel, d_t_miss_sup_t,d_t_miss_sup_t_obs)
+
+        w_miss_beneficial = np.broadcast_to(w_miss_beneficial, y_miss.shape)
 
         return d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial
         
@@ -250,8 +254,15 @@ class EstimandTruncatedByDeath(object):
             surv_pred_t_sel = np.expand_dims(np.transpose(surv_pred_t_sel, (-2,-1,0)),3)
             
             # Counterfactual outcomes at T_obs
-            index_to_keep = np.argmin((interval_bounds-T_obs_t_sel[0,0,:,:])**2, axis =1)
-            surv_pred_t_obs = np.stack([survival_pred[i, :,:, id_] for i, id_ in enumerate(index_to_keep)], axis = 0)
+            time_bound = ((T_obs_t_sel[0,0,:,:]/interval_length).astype(int))
+            remaining_time = T_obs_t_sel[0,0,:,:] - time_bound*interval_length
+            remaining_time = remaining_time.T[0]
+            time_bound = time_bound.T[0]
+
+            cum_hazard = (hazard_pred*interval_length).cumsum(axis= 2)
+            hazard_stop_bound = np.stack([cum_hazard[i, :,:, time_bound_stop] for i, time_bound_stop in enumerate(time_bound)], axis = 0)
+            hazard_remaining = np.stack([(remaining_time[i] * hazard_pred[i, :,:, time_bound_stop+1]) for i, time_bound_stop in enumerate(time_bound)], axis = 0)
+            surv_pred_t_obs = np.exp(-(hazard_stop_bound + hazard_remaining))
             surv_pred_t_obs = np.expand_dims(np.transpose(surv_pred_t_obs, (-2,-1,0)),3)
             
             # Get always survivors
@@ -284,7 +295,9 @@ class EstimandTruncatedByDeath(object):
 
                 # Compute mask
                 mask_data = np.array([always_survivor[int(chain_nb), int(draw_nb)]]).T
-                
+                surv_pred_t_sel_draw = np.array([surv_pred_t_sel[int(chain_nb), int(draw_nb)]]).T
+                surv_pred_t_obs_draw = np.array([surv_pred_t_obs[int(chain_nb), int(draw_nb)]]).T
+
                 coords_long = {"nb_cov": np.array(self.columns_for_pred)}
                 # Estimation of parameters
                 with pm.Model(coords=coords_long) as model_ps:
@@ -342,8 +355,8 @@ class EstimandTruncatedByDeath(object):
 
                 # Get Survival Incorporate Median treatment effect
                 d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial= EstimandTruncatedByDeath.get_schrodinger_distance(T_obs, t_sel, 
-                                                                                                                                       surv_pred_t_sel, 
-                                                                                                                                       surv_pred_t_obs, 
+                                                                                                                                       surv_pred_t_sel_draw, 
+                                                                                                                                       surv_pred_t_obs_draw, 
                                                                                                                                        y_obs, y_pred, 
                                                                                                                                        arm_obs)
                 distances = np.concat([d_miss_harmed, d_miss_beneficial], axis = 2)
