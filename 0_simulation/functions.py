@@ -5,7 +5,7 @@ import pymc as pm
 import os
 import arviz as az
 from pytensor import tensor as Tensor
-
+from sksurv.metrics import integrated_brier_score, cumulative_dynamic_auc
 
 
 class EstimandTruncatedByDeath(object):
@@ -151,6 +151,45 @@ class EstimandTruncatedByDeath(object):
         
         return trace_survival, interval_bounds, interval_length
     
+    def get_survival_metrics(self, df, trace_survival, interval_bounds, interval_length, nb_draws = 100):
+        # Baseline input data
+        df_baseline = df.groupby('ID').first()[['ARM', self.col_event_time] + self.columns_for_pred]
+        x_obs = df_baseline[self.columns_for_pred].values
+        arm_obs = df_baseline[["ARM"]].values
+        arm_obs_e = np.expand_dims(arm_obs,1)
+        
+        # Get reconstructed hazard
+        cov_effect_0 = np.expand_dims(np.exp(np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_survival.posterior[f"alpha_0"].values, (-1,0,1)), 0)).sum(axis = 1),3)
+        hazard_0 = cov_effect_0 * trace_survival.posterior[f"lambda_0_j"].values
+        cov_effect_1 = np.expand_dims(np.exp(np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_survival.posterior[f"alpha_1"].values, (-1,0,1)), 0)).sum(axis = 1),3)
+        hazard_1 = cov_effect_1 * trace_survival.posterior[f"lambda_1_j"].values
+
+        hazard_rec = np.expand_dims((arm_obs_e),1)*hazard_1 + np.expand_dims((1-arm_obs_e),1) * hazard_0
+
+        # Get reconstructed survival
+        survival_rec = self.get_survival(hazard_rec, interval_length)
+
+
+        ## Prepare data
+        start_time_id = 3
+        stop_time_id = -2
+        times = interval_bounds[start_time_id+1: stop_time_id]
+        train_a = np.core.records.fromarrays(df.groupby('ID').first()[['EVENT_BOOL', 'EVENT_TIME']].T.values,
+                                            names='col1, col2',
+                                            formats='bool, f')
+        estimate = 1-survival_rec[:,:, :,start_time_id: stop_time_id] 
+
+        # Compute metrics 
+        list_ibs = []
+        list_auc = []
+        j_draws = int(nb_draws/4) + 1
+        for i in range(4):
+            for j in range(j_draws):
+                    list_ibs.append(integrated_brier_score(train_a, train_a, (1 - estimate)[:,i, j,:], times))
+                    list_auc.append(cumulative_dynamic_auc(train_a, train_a, estimate[:,i, j,:], times, tied_tol=1e-08)[1])
+
+        return np.quantile(np.array(list_ibs),[0.025, 0.975]), np.quantile(np.array(list_auc),[0.025, 0.975])
+        
 
     ##########################################################################################################################################################
     #                                                               LONGITUDINAL
