@@ -5,7 +5,12 @@ import pymc as pm
 import os
 import arviz as az
 from pytensor import tensor as Tensor
+import joblib
 from sksurv.metrics import integrated_brier_score, cumulative_dynamic_auc
+
+import logging
+logger = logging.getLogger("pymc")
+logger.propagate = False
 
 
 class EstimandTruncatedByDeath(object):
@@ -16,8 +21,8 @@ class EstimandTruncatedByDeath(object):
                 col_event_bool,
                 columns_for_pred,
                 visits,
-                col_long_outcome_treated,
-                col_long_outcome_placebo,
+                col_long_outcome_treated= None, 
+                col_long_outcome_placebo= None, 
                 col_event_time_treated = None, 
                 col_event_bool_treated =  None, 
                 col_event_time_placebo =  None, 
@@ -27,15 +32,16 @@ class EstimandTruncatedByDeath(object):
         self.col_long_outcome = col_long_outcome
         self.col_event_time = col_event_time
         self.col_event_bool = col_event_bool
-        self.col_long_outcome_treated = col_long_outcome_treated
-        self.col_long_outcome_placebo = col_long_outcome_placebo
         self.columns_for_pred = columns_for_pred
         self.visits = visits
         # If simulation
-        self.col_event_time_treated = col_event_time_treated
-        self.col_event_bool_treated = col_event_bool_treated
-        self.col_event_time_placebo = col_event_time_placebo
-        self.col_event_bool_placebo = col_event_bool_placebo
+        if col_long_outcome_treated:
+            self.col_long_outcome_treated = col_long_outcome_treated
+            self.col_long_outcome_placebo = col_long_outcome_placebo
+            self.col_event_time_treated = col_event_time_treated
+            self.col_event_bool_treated = col_event_bool_treated
+            self.col_event_time_placebo = col_event_time_placebo
+            self.col_event_bool_placebo = col_event_bool_placebo
 
     ##########################################################################################################################################################
     #                                                               DATA METHODS
@@ -71,7 +77,7 @@ class EstimandTruncatedByDeath(object):
     @staticmethod
     def get_survival_trace(event_time, event_bool, covariates, arm, seed, show):
         # Model parameters
-        interval_length = 0.5 # TODO: Make sure that all visit times are factors of interval_length 
+        interval_length = 1. # TODO: Make sure that all visit times are factors of interval_length 
         small_delta = 0.001
 
         # Sampling parameters
@@ -244,24 +250,19 @@ class EstimandTruncatedByDeath(object):
 ##########################################################################################################################################################
 
 
-    def estimate_estimands(self, df, trace_survival, interval_bounds, interval_length, k_draws, seed, shaw):
+    def estimate_estimands(self, df, trace_survival, interval_bounds, interval_length, k_draws, seed, show, nb_jobs = 5):
 
-        df_results = pd.DataFrame(np.nan, 
+        df_results = pd.DataFrame("-", 
                             index = ["PS parameters", "PS imputation", "Pairwise", "SIM"],
                             columns = self.visits)
 
-        non_informative_std = 100
-        # Sampling parameters
-        n_samples = 1000
-        n_tune = 1000
-        n_cores = 4
-
         # Baseline input data
-        df_baseline = df.groupby('ID').first()[['ARM', self.col_event_time] + self.columns_for_pred]
+        df_baseline = df.groupby('ID').first()[['ARM', self.col_event_time, self.col_event_bool] + self.columns_for_pred]
         x_obs = df_baseline[self.columns_for_pred].values
         arm_obs = df_baseline[["ARM"]].values
         arm_obs_e = np.expand_dims(arm_obs,1)
         T_obs = np.expand_dims(np.expand_dims(np.expand_dims(df_baseline.groupby('ID').first()[self.col_event_time].values,0),0),3)
+        bool_obs = np.expand_dims(np.expand_dims(np.expand_dims(df_baseline.groupby('ID').first()[self.col_event_bool].values,0),0),3)
 
         # Get predicted hazard
         cov_effect_0 = np.expand_dims(np.exp(np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_survival.posterior[f"alpha_0"].values, (-1,0,1)), 0)).sum(axis = 1),3)
@@ -282,7 +283,7 @@ class EstimandTruncatedByDeath(object):
 
             # Join if observed longitudinal values
             df_t = df_baseline.join(df[df.index.get_level_values('TIME')==t_sel][[self.col_long_outcome]].reset_index("TIME"))
-            df_t[self.col_long_outcome] = df_t[self.col_long_outcome].fillna(-120000000000)
+            df_t[self.col_long_outcome] = df_t[self.col_long_outcome].fillna(-120000)
 
             # Observed outcomes
             y_obs = df_t[[self.col_long_outcome]].values
@@ -293,7 +294,7 @@ class EstimandTruncatedByDeath(object):
             surv_pred_t_sel = np.expand_dims(np.transpose(surv_pred_t_sel, (-2,-1,0)),3)
             
             # Counterfactual outcomes at T_obs
-            time_bound = ((T_obs_t_sel[0,0,:,:]/interval_length).astype(int))
+            time_bound = ((T_obs_t_sel[0,0,:,:]/interval_length).astype(int))-1
             remaining_time = T_obs_t_sel[0,0,:,:] - time_bound*interval_length
             remaining_time = remaining_time.T[0]
             time_bound = time_bound.T[0]
@@ -301,11 +302,11 @@ class EstimandTruncatedByDeath(object):
             cum_hazard = (hazard_pred*interval_length).cumsum(axis= 2)
             hazard_stop_bound = np.stack([cum_hazard[i, :,:, time_bound_stop] for i, time_bound_stop in enumerate(time_bound)], axis = 0)
             hazard_remaining = np.stack([(remaining_time[i] * hazard_pred[i, :,:, time_bound_stop+1]) for i, time_bound_stop in enumerate(time_bound)], axis = 0)
-            surv_pred_t_obs = np.exp(-(hazard_stop_bound + hazard_remaining))
+            surv_pred_t_obs = np.exp(-(hazard_stop_bound*np.expand_dims(np.expand_dims((time_bound>0),1),2) + hazard_remaining))
             surv_pred_t_obs = np.expand_dims(np.transpose(surv_pred_t_obs, (-2,-1,0)),3)
             
             # Get always survivors
-            always_survivor = (surv_pred_t_sel*(T_obs>t_sel))[:,:,:,0]
+            always_survivor = (surv_pred_t_sel*((T_obs>t_sel)|((T_obs==t_sel)&(bool_obs==0))))[:,:,:,0]
 
             # RMST
             rmst_t_sel = rmst_data_pred[:,:,:,np.argmin((interval_bounds-t_sel)**2)]
@@ -314,108 +315,135 @@ class EstimandTruncatedByDeath(object):
             # Survival linked results storage
             df_results.loc["Always survivors",t_sel] = EstimandTruncatedByDeath.to_string(always_survivor.sum(axis = 2))
             df_results.loc["RMST",t_sel] = EstimandTruncatedByDeath.to_string(rmst_effect.mean(axis = 2))
-            
-            list_ps_parameters = []
-            list_ps_imputation = []
-            list_pairwise = []
-            list_sim = []
 
-            for k in range(k_draws):
+            res_parallel = joblib.Parallel(n_jobs=nb_jobs, 
+                      prefer='processes')(joblib.delayed(self.one_survival_draw)(always_survivor, surv_pred_t_sel, 
+                                                                                                             surv_pred_t_obs, x_obs, y_obs, arm_obs, 
+                                                                                                             arm_obs_e, t_sel, T_obs, seed, k,
+                                                                                                             show = show) for k in range(k_draws))
 
-                # Plot the first iteration
-                if (k == 0) and shaw:
-                    show_graph = True
-                else:
-                    show_graph = False                                                                          
-
-                # Draw from survival posterior chains
-                chain_nb = np.random.random_integers(0,3)
-                draw_nb = np.random.random_integers(0,99)
-
-                # Compute mask
-                mask_data = np.array([always_survivor[int(chain_nb), int(draw_nb)]]).T
-                surv_pred_t_sel_draw = np.array([surv_pred_t_sel[int(chain_nb), int(draw_nb)]]).T
-                surv_pred_t_obs_draw = np.array([surv_pred_t_obs[int(chain_nb), int(draw_nb)]]).T
-
-                coords_long = {"nb_cov": np.array(self.columns_for_pred)}
-                # Estimation of parameters
-                with pm.Model(coords=coords_long) as model_ps:
-                    
-                    # Input data
-                    x = pm.Data("x", x_obs)
-                    y = pm.Data("y", y_obs)
-                    arm = pm.Data("arm", arm_obs)
-                    mask = pm.Data("mask", mask_data)
-                    t_selected = pm.Data("t_selected", t_sel)
-
-                    # Priors
-                    beta_0_0 = pm.Normal("beta_0_0", mu=-2, tau=3)
-                    beta_1_0 = pm.Normal("beta_1_0", mu=-2, tau=3) 
-                    beta_0_x = pm.Normal("beta_0_x", mu=0, tau=non_informative_std, dims = "nb_cov")
-                    beta_1_x = pm.Normal("beta_1_x", mu=0, tau=non_informative_std, dims = "nb_cov")
-                    sigma = pm.HalfNormal("sigma", non_informative_std)
-                    mu = pm.Deterministic("mu", (beta_0_0 + (x*beta_0_x).sum(axis = 1, keepdims = True) \
-                                                + arm*((beta_1_0 - beta_0_0) + (x*(beta_1_x - beta_0_x)).sum(axis = 1, keepdims = True)))*t_selected)
-
-                    # Likelihood
-                    obs = pm.Potential("obs", mask * pm.logp(pm.Normal.dist(mu=mu, sigma=sigma), y))
-                    
-                    # Sample
-                    trace_ps = pm.sample(n_samples,
-                                        tune=n_tune,
-                                        target_accept=0.99,
-                                        cores = n_cores,
-                                        random_seed=seed,
-                                        )
-                    # Plot
-                    if show_graph:
-                        az.plot_trace(trace_ps, var_names=["beta_0_0", "beta_1_0","beta_0_x", "beta_1_x", "sigma"])
-                        plt.show()
-                    
-
-                # Make predictions  
-                long_cov_effect_0 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_0_x"].values, (-1,0,1)), 0)).sum(axis = 1)
-                long_cov_effect_1 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_1_x"].values, (-1,0,1)), 0)).sum(axis = 1)
-                # Prediction
-                y_pred = (trace_ps.posterior['beta_0_0'].values + long_cov_effect_0 \
-                + (1- arm_obs_e)*((trace_ps.posterior['beta_1_0'].values - trace_ps.posterior['beta_0_0'].values) \
-                                    + (long_cov_effect_1 - long_cov_effect_0)))*t_sel
-                y_pred = np.expand_dims(np.transpose(y_pred, (-2,-1,0)), 3)
-
-                # Principal stratification effect with parameters
-                ps_effect_parameters = (trace_ps.posterior['beta_1_0'] - trace_ps.posterior['beta_0_0'])*t_sel
-                list_ps_parameters.append(ps_effect_parameters)
-
-                # Principal stratification with imputations
-                ps_effect_imputation = np.average((2 *arm_obs - 1) * (y_obs - y_pred), 
-                                                                axis = 2, 
-                                                                weights = mask_data[:,0])
-                list_ps_imputation.append(ps_effect_imputation)
-
-                # Get Survival Incorporate Median treatment effect
-                d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial= EstimandTruncatedByDeath.get_schrodinger_distance(T_obs, t_sel, 
-                                                                                                                                       surv_pred_t_sel_draw, 
-                                                                                                                                       surv_pred_t_obs_draw, 
-                                                                                                                                       y_obs, y_pred, 
-                                                                                                                                       arm_obs)
-                distances = np.concat([d_miss_harmed, d_miss_beneficial], axis = 2)
-                weights = np.concat([w_miss_harmed, w_miss_beneficial], axis = 2)
-                sim_effect = np.quantile(distances, 0.5, weights = weights, method= 'inverted_cdf', axis = 2)
-                list_sim.append(sim_effect)
-                
-                # Get pairwise comparison treatment effect
-                compare_bool = EstimandTruncatedByDeath.get_schrodinger_order_from_distance(d_miss_harmed, w_miss_harmed, 
-                                                                                            d_miss_beneficial, w_miss_beneficial)
-                pairwise_effect = np.average(compare_bool,axis=2)
-                list_pairwise.append(pairwise_effect)
-
+            list_ps_parameters = [one_draw[0] for one_draw in res_parallel]
+            list_ps_imputation = [one_draw[1] for one_draw in res_parallel]
+            list_sim = [one_draw[2] for one_draw in res_parallel]
+            list_pairwise = [one_draw[3] for one_draw in res_parallel]
+            list_bias = [one_draw[4] for one_draw in res_parallel]
+            list_absolute_bias = [one_draw[5] for one_draw in res_parallel]
+        
             # Treatment effect parameters
             df_results.loc["PS parameters", t_sel] = EstimandTruncatedByDeath.to_string(list_ps_parameters)
             df_results.loc["PS imputation",t_sel] = EstimandTruncatedByDeath.to_string(list_ps_imputation) 
             df_results.loc["Pairwise",t_sel] = EstimandTruncatedByDeath.to_string(list_pairwise) 
             df_results.loc["SIM",t_sel] = EstimandTruncatedByDeath.to_string(list_sim)
+            df_results.loc["bias",t_sel] = EstimandTruncatedByDeath.to_string(list_bias)
+            df_results.loc["absolute_bias",t_sel] = EstimandTruncatedByDeath.to_string(list_absolute_bias)
         
         return df_results
+    
+    def one_survival_draw(self, always_survivor, surv_pred_t_sel, surv_pred_t_obs, x_obs, y_obs, arm_obs, arm_obs_e, t_sel, T_obs, seed, k, show = False):
+
+        non_informative_std = 100
+        # Sampling parameters
+        n_samples = 1000
+        n_tune = 1000
+        n_cores = 4                   
+
+        # Plot the first iteration
+        if (k == 0) and show:
+            show_graph = True
+        else:
+            show_graph = False                                                 
+
+        # Draw from survival posterior chains
+        chain_nb = np.random.random_integers(0,3)
+        draw_nb = np.random.random_integers(0,99)
+
+        # Compute mask
+        mask_data = np.array([always_survivor[int(chain_nb), int(draw_nb)]]).T
+        surv_pred_t_sel_draw = np.array([surv_pred_t_sel[int(chain_nb), int(draw_nb)]]).T
+        surv_pred_t_obs_draw = np.array([surv_pred_t_obs[int(chain_nb), int(draw_nb)]]).T
+
+        coords_long = {"nb_cov": np.array(self.columns_for_pred)}
+        # Estimation of parameters
+        with pm.Model(coords=coords_long) as model_ps:
+            
+            # Input data
+            x = pm.Data("x", x_obs)
+            y = pm.Data("y", y_obs)
+            arm = pm.Data("arm", arm_obs)
+            mask = pm.Data("mask", mask_data)
+            t_selected = pm.Data("t_selected", t_sel)
+
+            # Priors
+            beta_0_0 = pm.Normal("beta_0_0", mu=-2, tau=3)
+            beta_1_0 = pm.Normal("beta_1_0", mu=-2, tau=3) 
+            beta_0_x = pm.Normal("beta_0_x", mu=0, tau=non_informative_std, dims = "nb_cov")
+            beta_1_x = pm.Normal("beta_1_x", mu=0, tau=non_informative_std, dims = "nb_cov")
+            sigma = pm.HalfNormal("sigma", non_informative_std)
+            mu = pm.Deterministic("mu", (beta_0_0 + (x*beta_0_x).sum(axis = 1, keepdims = True) \
+                                        + arm*((beta_1_0 - beta_0_0) + (x*(beta_1_x - beta_0_x)).sum(axis = 1, keepdims = True)))*t_selected)
+
+            # Likelihood
+            obs = pm.Potential("obs", mask * pm.logp(pm.Normal.dist(mu=mu, sigma=sigma), y))
+            
+            # Sample
+            trace_ps = pm.sample(n_samples,
+                                tune=n_tune,
+                                target_accept=0.99,
+                                cores = n_cores,
+                                random_seed=seed,
+                                )
+            # Plot
+            if show_graph:
+                az.plot_trace(trace_ps, var_names=["beta_0_0", "beta_1_0","beta_0_x", "beta_1_x", "sigma"])
+                plt.show()
+            
+
+        # Make predictions  
+        long_cov_effect_0 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_0_x"].values, (-1,0,1)), 0)).sum(axis = 1)
+        long_cov_effect_1 = (np.expand_dims(np.expand_dims(x_obs, 2),3)*np.expand_dims(np.transpose(trace_ps.posterior[f"beta_1_x"].values, (-1,0,1)), 0)).sum(axis = 1)
+        
+        # Prediction
+        y_pred = (trace_ps.posterior['beta_0_0'].values + long_cov_effect_0 \
+        + (1- arm_obs_e)*((trace_ps.posterior['beta_1_0'].values - trace_ps.posterior['beta_0_0'].values) \
+                            + (long_cov_effect_1 - long_cov_effect_0)))*t_sel
+        y_pred = np.expand_dims(np.transpose(y_pred, (-2,-1,0)), 3)
+
+        # Reconstruction
+        y_rec = (trace_ps.posterior['beta_0_0'].values + long_cov_effect_0 \
+        + (arm_obs_e)*((trace_ps.posterior['beta_1_0'].values - trace_ps.posterior['beta_0_0'].values) \
+                            + (long_cov_effect_1 - long_cov_effect_0)))*t_sel
+        y_rec = np.expand_dims(np.transpose(y_rec, (-2,-1,0)), 3)
+
+        # Principal stratification effect with parameters
+        ps_effect_parameters = (trace_ps.posterior['beta_1_0'] - trace_ps.posterior['beta_0_0'])*t_sel
+        
+        # Principal stratification with imputations
+        ps_effect_imputation = np.average((2 *arm_obs - 1) * (y_obs - y_pred), 
+                                                        axis = 2, 
+                                                        weights = mask_data[:,0])
+
+        # Get Survival Incorporate Median treatment effect
+        d_miss_harmed, w_miss_harmed, d_miss_beneficial, w_miss_beneficial= EstimandTruncatedByDeath.get_schrodinger_distance(T_obs, t_sel, 
+                                                                                                                                surv_pred_t_sel_draw, 
+                                                                                                                                surv_pred_t_obs_draw, 
+                                                                                                                                y_obs, y_pred, 
+                                                                                                                                arm_obs)
+        distances = np.concat([d_miss_harmed, d_miss_beneficial], axis = 2)
+        weights = np.concat([w_miss_harmed, w_miss_beneficial], axis = 2)
+        sim_effect = np.quantile(distances, 0.5, weights = weights, method= 'inverted_cdf', axis = 2)
+        
+        # Get pairwise comparison treatment effect
+        compare_bool = EstimandTruncatedByDeath.get_schrodinger_order_from_distance(d_miss_harmed, w_miss_harmed, 
+                                                                                    d_miss_beneficial, w_miss_beneficial)
+        pairwise_effect = np.average(compare_bool,axis=2)
+
+        # Metric
+        bias = np.average(y_rec - y_obs, axis = 2, weights = mask_data[:,0])
+        absolute_bias = np.average(abs(y_rec - y_obs), axis = 2, weights = mask_data[:,0])
+
+        return ps_effect_parameters, ps_effect_imputation, sim_effect, pairwise_effect, bias, absolute_bias
+        
+
 
 
     ##########################################################################################################################################################
@@ -450,7 +478,7 @@ class EstimandTruncatedByDeath(object):
 
             # RMST
             real_rmst = (df_t["EVENT_TIME_SIM_TREATED"].clip(upper = t_sel) - df_t["EVENT_TIME_SIM_PLACEBO"].clip(upper = t_sel)).mean()
-            df_results.loc["RMST",(t_sel,f"s", seed)] = str(round(real_rmst, 2))
+            df_results.loc["RMST",(t_sel,f"s", seed)] = str(real_rmst)
 
             # Always survivors
             real_always_survivor = (df_t["EVENT_TIME_SIM_PLACEBO"]>t_sel)&(df_t["EVENT_TIME_SIM_TREATED"]>t_sel)
@@ -458,8 +486,8 @@ class EstimandTruncatedByDeath(object):
 
             # Real principal stratification effect
             real_ps_effect = (df_t[real_always_survivor]['ALSFRS_R_TOTAL_SIM_TREATED'] - df_t[real_always_survivor]['ALSFRS_R_TOTAL_SIM_PLACEBO']).mean()
-            df_results.loc["PS parameters",(t_sel,f"s", seed)] = str(round(real_ps_effect, 2))
-            df_results.loc["PS imputation",(t_sel,f"s", seed)] = str(round(real_ps_effect, 2))
+            df_results.loc["PS parameters",(t_sel,f"s", seed)] = str(real_ps_effect)
+            df_results.loc["PS imputation",(t_sel,f"s", seed)] = str(real_ps_effect)
 
             # Get pairwise comparison treatment effect
             real_compare_bool = (1-real_always_survivor)*EstimandTruncatedByDeath.get_order_from_simulation(df_t["EVENT_TIME_SIM_PLACEBO"],
@@ -467,7 +495,7 @@ class EstimandTruncatedByDeath(object):
                         + real_always_survivor*EstimandTruncatedByDeath.get_order_from_simulation(df_t["ALSFRS_R_TOTAL_SIM_PLACEBO"], 
                                                                                                   df_t["ALSFRS_R_TOTAL_SIM_TREATED"])
             real_pairwise_effect = np.average(real_compare_bool)
-            df_results.loc["Pairwise",(t_sel,f"s", seed)] = str(round(real_pairwise_effect, 2))
+            df_results.loc["Pairwise",(t_sel,f"s", seed)] = str(real_pairwise_effect)
 
 
             # Get Survival Incorporate Median treatment effect
@@ -476,14 +504,14 @@ class EstimandTruncatedByDeath(object):
                                             EstimandTruncatedByDeath.get_death_distance_from_simulation(df_t["EVENT_TIME_SIM_PLACEBO"],
                                                                                                         df_t["EVENT_TIME_SIM_TREATED"]))
             real_sim_effect = np.median(real_compare_distance)
-            df_results.loc["SIM",(t_sel,f"s", seed)] = str(round(real_sim_effect, 2))
+            df_results.loc["SIM",(t_sel,f"s", seed)] = str(real_sim_effect)
 
         return df_results
 
 
     @staticmethod
     def to_string(input):
-        return "[" + ", ".join(str(x) for x in np.quantile(input, [0.025, 0.975]).round(2).astype(str)) + "]"
+        return "[" + ", ".join(str(x) for x in np.quantile(input, [0.025, 0.975]).astype(str)) + "]"
 
 
 

@@ -1,13 +1,10 @@
 import pandas as pd
 import numpy as np
-import statsmodels.stats.api as sms
 import matplotlib.pyplot as plt
 from collections import OrderedDict
-from lifelines import KaplanMeierFitter
 from sklearn import tree, svm
 from scipy.stats import t
 import json
-from dill.source import getsource
 import copy
 
 import math as m
@@ -22,8 +19,7 @@ class SimulateData(object):
 
     ##########################################################################################################################################################
     #                                                               DATA METHODS
-    ##########################################################################################################################################################
-
+    ##########################################################################################################################################################    
 
     def draw_covariates(self, dict_param):
 
@@ -35,8 +31,8 @@ class SimulateData(object):
 
         for cov in name_covariates:
 
-            if type(population[0][cov]) == str:
-                print(cov, population[0][cov])
+            if len(population[0][cov]) == 1:
+                #print(cov, population[0][cov])
                 for i in range(len(population)):
                     assert population[i][cov] == population[0][cov]
                 dict_covariates[cov] = dict_covariates[population[0][cov]] 
@@ -46,15 +42,19 @@ class SimulateData(object):
                         N_strat = dict_param["N"] - len(dict_covariates[cov])
                     else:
                         N_strat = int(dict_param["N"]*population[i]['p'])
-                    print(cov, i, N_strat)
-
-                X_a_g = np.random.normal(population[i][cov][0],population[i][cov][1], N_strat)
+                    #print(cov, i, N_strat)
+                if population[0][cov][0] == "B":
+                    X_a_g = np.random.binomial(population[i][cov][1],population[i][cov][2], N_strat)
+                elif population[0][cov][0] == "N":
+                    X_a_g = np.random.normal(population[i][cov][1],population[i][cov][2], N_strat)
+                else:
+                    raise("Not implemented")
                 dict_covariates[cov] = np.concatenate([dict_covariates[cov], X_a_g])
 
             # Resize
             dict_covariates[cov].resize(dict_param["N"],1)
 
-        return dict_covariates 
+        return dict_covariates
 
 ##########################################################################################################################################################
 #                                                               OUTCOME COMPUTATIONS
